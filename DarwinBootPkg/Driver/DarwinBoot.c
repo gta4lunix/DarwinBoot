@@ -9,6 +9,9 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiDecompressLib.h>
 #include <Library/UefiLib.h>
+#if __has_include (<Library/UniXNUBootSplash.h>)
+#include <Library/UniXNUBootSplash.h>
+#endif
 #include <Protocol/UniXNULoader.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/GraphicsOutput.h>
@@ -65,6 +68,27 @@ ReadBootVideo (UINT64 Video[6])
 }
 
 STATIC
+BOOLEAN
+DrawBootLogo (CONST CHAR8 *CommandLine)
+{
+#if __has_include (<Library/UniXNUBootSplash.h>)
+  STATIC CONST CHAR8 Token[] = "gta4l-boot-logo=1";
+  CONST CHAR8        *Arg;
+
+  for (Arg = CommandLine; *Arg != '\0'; Arg++) {
+    if (((Arg == CommandLine) || (Arg[-1] == ' ') || (Arg[-1] == '\t')) &&
+        (AsciiStrnCmp (Arg, Token, sizeof (Token) - 1) == 0) &&
+        ((Arg[sizeof (Token) - 1] == ' ') || (Arg[sizeof (Token) - 1] == '\t') || (Arg[sizeof (Token) - 1] == '\0'))) {
+      return UniXNUShowBootSplash ();
+    }
+  }
+#else
+  (VOID)CommandLine;
+#endif
+  return FALSE;
+}
+
+STATIC
 EFI_STATUS
 ReadFile (
   EFI_FILE_PROTOCOL *Root,
@@ -114,7 +138,8 @@ STATIC
 EFI_STATUS
 DecompressKernel (
   IN OUT VOID   **Data,
-  IN OUT UINTN  *Size
+  IN OUT UINTN  *Size,
+  IN BOOLEAN    SplashReady
   )
 {
   UINT32      DestinationSize;
@@ -149,7 +174,9 @@ DecompressKernel (
   FreePool (*Data);
   *Data = Destination;
   *Size = DestinationSize;
-  Print (L"DARWINBOOT: kernel decompressed to %lu bytes\n", (UINT64)DestinationSize);
+  if (!SplashReady) {
+    Print (L"DARWINBOOT: kernel decompressed to %lu bytes\n", (UINT64)DestinationSize);
+  }
   return EFI_SUCCESS;
 }
 
@@ -544,6 +571,7 @@ Boot (
   UINT32                          Version;
   UINTN                           Attempt;
   CHAR8                           CommandLine[1024];
+  BOOLEAN                         SplashReady;
   UINT64                          Video[6];
 
   (VOID)This;
@@ -567,6 +595,7 @@ Boot (
       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
     }
   }
+  SplashReady = DrawBootLogo (CommandLine);
   Root = NULL;
   Image = NULL;
   Tree = NULL;
@@ -583,7 +612,7 @@ Boot (
   if (EFI_ERROR (Status)) { return Status; }
   Status = ReadFile (Root, Request->KernelPath, SIZE_128MB, &Image, &ImageSize);
   if (EFI_ERROR (Status)) { goto Fail; }
-  Status = DecompressKernel (&Image, &ImageSize);
+  Status = DecompressKernel (&Image, &ImageSize, SplashReady);
   if (EFI_ERROR (Status)) { goto Fail; }
   Status = ParseKernel (Image, ImageSize, &Kernel);
   if (EFI_ERROR (Status)) { goto Fail; }
@@ -707,33 +736,38 @@ Boot (
   Root->Close (Root); Root = NULL;
   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
   if (EFI_ERROR (Status)) { goto Fail; }
-  Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
-  Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
-         Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
-  Print (L"DARWINBOOT: command line: %a\n", CommandLine);
-  Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
+  if (!SplashReady) {
+    SplashReady = DrawBootLogo (CommandLine);
+  }
+  if (!SplashReady) {
+    Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+           Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+    Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+    Print (L"DARWINBOOT: command line: %a\n", CommandLine);
+    Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
 
-  //
-  // The same facts in large type over the whole screen. The firmware's log
-  // draws far larger than the text console, and the form feed clears the
-  // screen first. This is what stays visible if the kernel never draws.
-  //
-  DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
-  DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
-  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
-  DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
-  DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
-  DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 4)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 8)),
-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 12))));
-  DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
-  DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
-          READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-  DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
-  DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
+    //
+    // The same facts in large type over the whole screen. The firmware's log
+    // draws far larger than the text console, and the form feed clears the
+    // screen first. This is what stays visible if the kernel never draws.
+    //
+    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
+    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
+    DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
+    DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
+    DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
+    DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
+            ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base)),
+            ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 4)),
+            ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 8)),
+            ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 12))));
+    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
+    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
+            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
+  }
   for (Attempt = 0; Attempt < 3; Attempt++) {
     MapSize = Capacity;
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
@@ -743,7 +777,7 @@ Boot (
     }
     Status = gBS->ExitBootServices (mImage, Key);
     if (!EFI_ERROR (Status)) {
-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, SplashReady ? 0 : Video[0], Video[2] * Video[4]);
       CpuDeadLoop ();
     }
     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
